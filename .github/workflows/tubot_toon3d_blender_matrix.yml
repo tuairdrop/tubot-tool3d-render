@@ -1,0 +1,152 @@
+name: TuBot 3D Toon TOI — Blender 4.2 LTS 20-Worker Parallel Matrix
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Unique job ID matching Release tag toon3d-<job_id>"
+        required: true
+        type: string
+      total_frames:
+        description: "Exact total frame count"
+        required: true
+        type: string
+      workers:
+        description: "Number of parallel 4-vCPU runners (1-20)"
+        required: false
+        default: "20"
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Compute 20-worker frame slices
+        id: plan
+        run: |
+          python3 - << 'PYEOF'
+          import json, math, os
+          total = max(1, int("${{ inputs.total_frames }}"))
+          workers = max(1, min(20, int("${{ inputs.workers }}")))
+          workers = min(workers, max(1, math.ceil(total / 15)))
+          base, rem = divmod(total, workers)
+          items = []
+          cur = 0
+          for i in range(workers):
+              sz = base + (1 if i < rem else 0)
+              if sz <= 0:
+                  continue
+              ef = min(total - 1, cur + sz - 1)
+              items.append({"idx": f"{i:02d}", "sf": str(cur), "ef": str(ef)})
+              cur = ef + 1
+          mj = json.dumps({"include": items})
+          print("Matrix:", mj)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"matrix={mj}\n")
+          PYEOF
+
+  render_chunk:
+    needs: plan
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Install FFmpeg & Mesa LLVMpipe runtime libs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libgl1-mesa-dri libglu1-mesa libxi6 libxrender1 libxxf86vm1 libxfixes3 libxkbcommon0 libsm6 libegl1 fonts-dejavu-core || true
+
+      - name: Cache Blender 4.2.3 LTS Linux (fast after Run 1)
+        id: cache-blender
+        uses: actions/cache@v4
+        with:
+          path: /tmp/blender42
+          key: tubot-blender-4.2.3-linux-x64-v1
+
+      - name: Download Blender 4.2.3 LTS + Pillow/NumPy (if cache miss)
+        if: steps.cache-blender.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/blender42
+          wget -q --tries=3 https://download.blender.org/release/Blender4.2/blender-4.2.3-linux-x64.tar.xz -O /tmp/bl.tar.xz
+          tar -xf /tmp/bl.tar.xz -C /tmp/blender42 --strip-components=1
+          rm -f /tmp/bl.tar.xz
+          BL_PY=$(ls /tmp/blender42/4.2/python/bin/python3.* | grep -E 'python3\.[0-9]+$' | head -n 1)
+          "$BL_PY" -m ensurepip || true
+          "$BL_PY" -m pip install -q pillow numpy
+
+      - name: Download toon3d bundle.zip from Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p /tmp/toon_job
+          gh release download "toon3d-${{ inputs.job_id }}" -R "${{ github.repository }}" -p "bundle.zip" -D /tmp/toon_job --clobber
+          unzip -q /tmp/toon_job/bundle.zip -d /tmp/toon_job/work
+
+      - name: Render 3D Toon + 2D Insert chunk ${{ matrix.idx }} (frames ${{ matrix.sf }}-${{ matrix.ef }})
+        env:
+          GALLIUM_DRIVER: llvmpipe
+          LIBGL_ALWAYS_SOFTWARE: "true"
+          HOME: /tmp
+        run: |
+          OUT="/tmp/toon_job/chunk_${{ matrix.idx }}.mp4"
+          /tmp/blender42/blender -b --factory-startup -noaudio \
+            --python /tmp/toon_job/work/toon3d_studio/director_engine.py \
+            -- \
+            --job /tmp/toon_job/work/job.json \
+            --start-frame "${{ matrix.sf }}" \
+            --end-frame "${{ matrix.ef }}" \
+            --out "$OUT" \
+            --profile cpu_fast
+          EXP=$(( ${{ matrix.ef }} - ${{ matrix.sf }} + 1 ))
+          GOT=$(ffprobe -v error -select_streams v:0 -show_entries stream=nb_frames -of default=nk=1:nw=1 "$OUT")
+          echo "Chunk ${{ matrix.idx }} frames: $GOT (expected $EXP)"
+          if [ -z "$GOT" ] || [ "$GOT" -lt $(( EXP - 2 )) ]; then
+            echo "ERROR: frame count mismatch!"
+            exit 1
+          fi
+
+      - name: Upload chunk ${{ matrix.idx }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: toonchunk-${{ inputs.job_id }}-${{ matrix.idx }}
+          path: /tmp/toon_job/chunk_${{ matrix.idx }}.mp4
+          retention-days: 1
+
+  stitch_and_publish:
+    needs: render_chunk
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all rendered chunks
+        uses: actions/download-artifact@v4
+        with:
+          pattern: toonchunk-${{ inputs.job_id }}-*
+          merge-multiple: true
+          path: /tmp/toon_chunks
+
+      - name: Lossless concat -> video_only.mp4 & publish to Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          which ffmpeg >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+          python3 - << 'PYEOF'
+          import glob, subprocess
+          files = sorted(glob.glob("/tmp/toon_chunks/chunk_*.mp4"))
+          assert files, "No chunks downloaded!"
+          with open("/tmp/concat.txt", "w", encoding="utf-8") as fh:
+              for f in files:
+                  fh.write(f"file '{f}'\n")
+          subprocess.run([
+              "ffmpeg", "-y", "-loglevel", "error",
+              "-f", "concat", "-safe", "0", "-i", "/tmp/concat.txt",
+              "-c:v", "copy", "-movflags", "+faststart", "/tmp/video_only.mp4"
+          ], check=True)
+          PYEOF
+          gh release upload "toon3d-${{ inputs.job_id }}" -R "${{ github.repository }}" /tmp/video_only.mp4 --clobber
