@@ -90,10 +90,19 @@ jobs:
           gh release download "toon3d-${{ inputs.job_id }}" -R "${{ github.repository }}" -p "bundle.zip" -D /tmp/toon_job --clobber
           unzip -q /tmp/toon_job/bundle.zip -d /tmp/toon_job/work
 
+      - name: Cache CC0 3D GLB Asset Library
+        uses: actions/cache@v4
+        with:
+          path: /tmp/glb_cache
+          key: tubot-glb-cache-v5-${{ github.run_id }}
+          restore-keys: |
+            tubot-glb-cache-v5-
+
       - name: Render 3D Toon + 2D Insert chunk ${{ matrix.idx }} (frames ${{ matrix.sf }}-${{ matrix.ef }})
         env:
           GALLIUM_DRIVER: llvmpipe
           LIBGL_ALWAYS_SOFTWARE: "true"
+          TUBOT_GLB_CACHE: /tmp/glb_cache
           HOME: /tmp
         run: |
           OUT="/tmp/toon_job/chunk_${{ matrix.idx }}.mp4"
