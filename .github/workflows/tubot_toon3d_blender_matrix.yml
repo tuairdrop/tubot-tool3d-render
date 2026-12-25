@@ -16,6 +16,31 @@ on:
         required: false
         default: "20"
         type: string
+      mode:
+        description: "full | patch | contact_sheet"
+        required: false
+        default: "full"
+        type: string
+      start_frame:
+        description: "Optional start frame for patch mode"
+        required: false
+        default: "0"
+        type: string
+      end_frame:
+        description: "Optional end frame for patch mode (-1 = end)"
+        required: false
+        default: "-1"
+        type: string
+      frame_list:
+        description: "Comma-separated global frames for contact_sheet mode"
+        required: false
+        default: ""
+        type: string
+      export_blend_scene:
+        description: "Optional scene ID to also export scene.blend"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -27,24 +52,32 @@ jobs:
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
-      - name: Compute 20-worker frame slices
+      - name: Compute worker slices (full / patch / contact_sheet)
         id: plan
         run: |
           python3 - << 'PYEOF'
           import json, math, os
+          mode = ("${{ inputs.mode }}" or "full").strip().lower()
           total = max(1, int("${{ inputs.total_frames }}"))
-          workers = max(1, min(20, int("${{ inputs.workers }}")))
-          workers = min(workers, max(1, math.ceil(total / 15)))
-          base, rem = divmod(total, workers)
-          items = []
-          cur = 0
-          for i in range(workers):
-              sz = base + (1 if i < rem else 0)
-              if sz <= 0:
-                  continue
-              ef = min(total - 1, cur + sz - 1)
-              items.append({"idx": f"{i:02d}", "sf": str(cur), "ef": str(ef)})
-              cur = ef + 1
+          if mode == "contact_sheet":
+              items = [{"idx": "00", "sf": "0", "ef": "0"}]
+          else:
+              sf_in = max(0, min(total - 1, int("${{ inputs.start_frame }}" or "0")))
+              ef_raw = int("${{ inputs.end_frame }}" or "-1")
+              ef_in = (total - 1) if ef_raw < 0 else max(sf_in, min(total - 1, ef_raw))
+              span = max(1, ef_in - sf_in + 1)
+              workers = max(1, min(20, int("${{ inputs.workers }}" or "20")))
+              workers = min(workers, max(1, math.ceil(span / 15)))
+              base, rem = divmod(span, workers)
+              items = []
+              cur = sf_in
+              for i in range(workers):
+                  sz = base + (1 if i < rem else 0)
+                  if sz <= 0:
+                      continue
+                  ef = min(ef_in, cur + sz - 1)
+                  items.append({"idx": f"{i:02d}", "sf": str(cur), "ef": str(ef)})
+                  cur = ef + 1
           mj = json.dumps({"include": items})
           print("Matrix:", mj)
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
@@ -98,31 +131,53 @@ jobs:
           restore-keys: |
             tubot-glb-cache-v5-
 
-      - name: Render 3D Toon + 2D Insert chunk ${{ matrix.idx }} (frames ${{ matrix.sf }}-${{ matrix.ef }})
+      - name: Render 3D Toon + 2D Insert chunk ${{ matrix.idx }} (mode=${{ inputs.mode }})
         env:
           GALLIUM_DRIVER: llvmpipe
           LIBGL_ALWAYS_SOFTWARE: "true"
           TUBOT_GLB_CACHE: /tmp/glb_cache
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HOME: /tmp
         run: |
-          OUT="/tmp/toon_job/chunk_${{ matrix.idx }}.mp4"
-          /tmp/blender42/blender -b --factory-startup -noaudio \
-            --python /tmp/toon_job/work/toon3d_studio/director_engine.py \
-            -- \
-            --job /tmp/toon_job/work/job.json \
-            --start-frame "${{ matrix.sf }}" \
-            --end-frame "${{ matrix.ef }}" \
-            --out "$OUT" \
-            --profile cpu_fast
-          EXP=$(( ${{ matrix.ef }} - ${{ matrix.sf }} + 1 ))
-          GOT=$(ffprobe -v error -select_streams v:0 -show_entries stream=nb_frames -of default=nk=1:nw=1 "$OUT")
-          echo "Chunk ${{ matrix.idx }} frames: $GOT (expected $EXP)"
-          if [ -z "$GOT" ] || [ "$GOT" -lt $(( EXP - 2 )) ]; then
-            echo "ERROR: frame count mismatch!"
-            exit 1
+          MODE="${{ inputs.mode }}"
+          if [ "$MODE" = "contact_sheet" ]; then
+            /tmp/blender42/blender -b --factory-startup -noaudio \
+              --python /tmp/toon_job/work/toon3d_studio/director_engine.py \
+              -- \
+              --job /tmp/toon_job/work/job.json \
+              --frames "${{ inputs.frame_list }}" \
+              --contact-sheet-dir /tmp/toon_job/cs_frames \
+              --contact-sheet-out /tmp/toon_job/contact_sheet.jpg \
+              --profile cpu_fast
+            gh release upload "toon3d-${{ inputs.job_id }}" -R "${{ github.repository }}" /tmp/toon_job/contact_sheet.jpg --clobber
+          else
+            OUT="/tmp/toon_job/chunk_${{ matrix.idx }}.mp4"
+            BLEND_ARGS=""
+            if [ "${{ matrix.idx }}" = "00" ] && [ -n "${{ inputs.export_blend_scene }}" ]; then
+              BLEND_ARGS="--export-blend /tmp/toon_job/scene.blend --export-blend-scene ${{ inputs.export_blend_scene }}"
+            fi
+            /tmp/blender42/blender -b --factory-startup -noaudio \
+              --python /tmp/toon_job/work/toon3d_studio/director_engine.py \
+              -- \
+              --job /tmp/toon_job/work/job.json \
+              --start-frame "${{ matrix.sf }}" \
+              --end-frame "${{ matrix.ef }}" \
+              --out "$OUT" \
+              --profile cpu_fast $BLEND_ARGS
+            if [ -f /tmp/toon_job/scene.blend ]; then
+              gh release upload "toon3d-${{ inputs.job_id }}" -R "${{ github.repository }}" /tmp/toon_job/scene.blend --clobber || true
+            fi
+            EXP=$(( ${{ matrix.ef }} - ${{ matrix.sf }} + 1 ))
+            GOT=$(ffprobe -v error -select_streams v:0 -show_entries stream=nb_frames -of default=nk=1:nw=1 "$OUT")
+            echo "Chunk ${{ matrix.idx }} frames: $GOT (expected $EXP)"
+            if [ -z "$GOT" ] || [ "$GOT" -lt $(( EXP - 2 )) ]; then
+              echo "ERROR: frame count mismatch!"
+              exit 1
+            fi
           fi
 
       - name: Upload chunk ${{ matrix.idx }}
+        if: inputs.mode != 'contact_sheet'
         uses: actions/upload-artifact@v4
         with:
           name: toonchunk-${{ inputs.job_id }}-${{ matrix.idx }}
@@ -131,6 +186,7 @@ jobs:
 
   stitch_and_publish:
     needs: render_chunk
+    if: inputs.mode != 'contact_sheet'
     runs-on: ubuntu-latest
     steps:
       - name: Download all rendered chunks
