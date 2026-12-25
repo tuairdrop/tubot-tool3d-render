@@ -1,0 +1,242 @@
+name: TuBot 3D Toon TOI — Hybrid V3 20-Worker Parallel Matrix
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Unique job ID matching Release tag toon3d-<job_id>"
+        required: true
+        type: string
+      total_frames:
+        description: "Exact total frame count"
+        required: true
+        type: string
+      workers:
+        description: "Number of parallel 4-vCPU runners (1-20)"
+        required: false
+        default: "20"
+        type: string
+      mode:
+        description: "full | patch | contact_sheet"
+        required: false
+        default: "full"
+        type: string
+      start_frame:
+        description: "Optional start frame for patch mode"
+        required: false
+        default: "0"
+        type: string
+      end_frame:
+        description: "Optional end frame for patch mode (-1 = end)"
+        required: false
+        default: "-1"
+        type: string
+      frame_list:
+        description: "Comma-separated global frames for contact_sheet mode"
+        required: false
+        default: ""
+        type: string
+      profile:
+        description: "Render backend profile (auto | gl | standalone)"
+        required: false
+        default: "auto"
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Compute worker slices (full / patch / contact_sheet)
+        id: plan
+        run: |
+          python3 - << 'PYEOF'
+          import json, math, os
+          mode = ("${{ inputs.mode }}" or "full").strip().lower()
+          total = max(1, int("${{ inputs.total_frames }}"))
+          if mode == "contact_sheet":
+              items = [{"idx": "00", "sf": "0", "ef": "0"}]
+          else:
+              sf_in = max(0, min(total - 1, int("${{ inputs.start_frame }}" or "0")))
+              ef_raw = int("${{ inputs.end_frame }}" or "-1")
+              ef_in = (total - 1) if ef_raw < 0 else max(sf_in, min(total - 1, ef_raw))
+              span = max(1, ef_in - sf_in + 1)
+              workers = max(1, min(20, int("${{ inputs.workers }}" or "20")))
+              workers = min(workers, max(1, math.ceil(span / 15)))
+              base, rem = divmod(span, workers)
+              items = []
+              cur = sf_in
+              for i in range(workers):
+                  sz = base + (1 if i < rem else 0)
+                  if sz <= 0:
+                      continue
+                  ef = min(ef_in, cur + sz - 1)
+                  items.append({"idx": f"{i:02d}", "sf": str(cur), "ef": str(ef), "ef_excl": str(ef + 1)})
+                  cur = ef + 1
+          mj = json.dumps({"include": items})
+          print("Matrix:", mj)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"matrix={mj}\n")
+          PYEOF
+
+  render_chunk:
+    needs: plan
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Install FFmpeg & Mesa EGL/OpenGL libs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libegl1 libgl1-mesa-dri libgles2 libgl1 fonts-dejavu-core
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download toon3d bundle.zip from Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p /tmp/toon_job/work
+          gh release download "toon3d-${{ inputs.job_id }}" -R "${{ github.repository }}" -p "bundle.zip" -D /tmp/toon_job --clobber
+          unzip -q -o /tmp/toon_job/bundle.zip -d /tmp/toon_job/work
+
+      - name: Cache Python Hybrid V3 venv (moderngl + glcontext + pillow + numpy)
+        id: cache-py-v3
+        uses: actions/cache@v4
+        with:
+          path: /tmp/v3_venv
+          key: tubot-v3-py-${{ runner.os }}-v1
+
+      - name: Install Python Hybrid V3 packages (if cache miss)
+        if: steps.cache-py-v3.outputs.cache-hit != 'true'
+        run: |
+          python3 -m venv /tmp/v3_venv
+          /tmp/v3_venv/bin/pip install --upgrade pip -q
+          /tmp/v3_venv/bin/pip install -q moderngl glcontext pillow numpy
+
+      - name: Cache Node.js 22 @napi-rs/canvas dependencies
+        id: cache-npm-v3
+        uses: actions/cache@v4
+        with:
+          path: |
+            /tmp/v3_node/node_modules
+            /tmp/v3_npm_cache
+          key: tubot-v3-node22-napi-canvas-${{ runner.os }}-v1
+
+      - name: Install @napi-rs/canvas (if cache miss)
+        if: steps.cache-npm-v3.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/v3_node /tmp/v3_npm_cache
+          if [ -f /tmp/toon_job/work/toon3d_studio/v3_engine/package.json ]; then
+            cp /tmp/toon_job/work/toon3d_studio/v3_engine/package.json /tmp/v3_node/package.json
+            cd /tmp/v3_node && npm install --no-audit --no-fund --cache /tmp/v3_npm_cache
+          else
+            cd /tmp/v3_node && npm init -y >/dev/null 2>&1 && npm install --no-audit --no-fund --cache /tmp/v3_npm_cache @napi-rs/canvas
+          fi
+
+      - name: Link cached node_modules into v3_engine
+        run: |
+          mkdir -p /tmp/toon_job/work/toon3d_studio/v3_engine
+          rm -rf /tmp/toon_job/work/toon3d_studio/v3_engine/node_modules
+          ln -s /tmp/v3_node/node_modules /tmp/toon_job/work/toon3d_studio/v3_engine/node_modules
+
+      - name: Render Hybrid V3 chunk ${{ matrix.idx }} (mode=${{ inputs.mode }})
+        env:
+          PYTHONPATH: /tmp/toon_job/work
+          NODE_PATH: /tmp/v3_node/node_modules
+          GALLIUM_DRIVER: llvmpipe
+          LIBGL_ALWAYS_SOFTWARE: "true"
+          MESA_GL_VERSION_OVERRIDE: "3.3"
+          EGL_PLATFORM: surfaceless
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          export PATH="/tmp/v3_venv/bin:$PATH"
+          MODE="${{ inputs.mode }}"
+          PROFILE="${{ inputs.profile }}"
+          case "$PROFILE" in
+            auto|gl|standalone) ;;
+            *) PROFILE="auto" ;;
+          esac
+
+          if [ "$MODE" = "contact_sheet" ]; then
+            mkdir -p /tmp/toon_job/cs_frames
+            python3 /tmp/toon_job/work/toon3d_studio/v3_engine/runner.py \
+              --job /tmp/toon_job/work/job.json \
+              --frames "${{ inputs.frame_list }}" \
+              --contact-sheet-dir /tmp/toon_job/cs_frames \
+              --contact-sheet-out /tmp/toon_job/contact_sheet.jpg \
+              --profile "$PROFILE"
+            if [ ! -f /tmp/toon_job/contact_sheet.jpg ]; then
+              python3 -c "import glob,math; from PIL import Image; imgs=sorted(glob.glob('/tmp/toon_job/cs_frames/*.png')+glob.glob('/tmp/toon_job/cs_frames/*.jpg')); assert imgs,'No contact sheet frames rendered!'; cols=min(3,len(imgs)); rows=math.ceil(len(imgs)/cols); tw,th=640,360; s=Image.new('RGB',(cols*tw,rows*th),(15,23,42)); [s.paste(Image.open(p).convert('RGB').resize((tw,th),Image.Resampling.LANCZOS),((i%cols)*tw,(i//cols)*th)) for i,p in enumerate(imgs)]; s.save('/tmp/toon_job/contact_sheet.jpg',quality=92)"
+            fi
+            gh release upload "toon3d-${{ inputs.job_id }}" -R "${{ github.repository }}" /tmp/toon_job/contact_sheet.jpg --clobber
+          else
+            OUT="/tmp/toon_job/chunk_${{ matrix.idx }}.mp4"
+            python3 /tmp/toon_job/work/toon3d_studio/v3_engine/runner.py \
+              --job /tmp/toon_job/work/job.json \
+              --start-frame "${{ matrix.sf }}" \
+              --end-frame "${{ matrix.ef_excl }}" \
+              --out "$OUT" \
+              --profile "$PROFILE"
+            EXP=$(( ${{ matrix.ef_excl }} - ${{ matrix.sf }} ))
+            GOT=$(ffprobe -v error -select_streams v:0 -show_entries stream=nb_frames -of default=nk=1:nw=1 "$OUT")
+            if [ -z "$GOT" ] || [ "$GOT" = "N/A" ]; then
+              GOT=$(ffprobe -v error -count_packets -select_streams v:0 -show_entries stream=nb_read_packets -of default=nk=1:nw=1 "$OUT")
+            fi
+            echo "Chunk ${{ matrix.idx }} frames: $GOT (expected $EXP)"
+            if [ -z "$GOT" ] || ! [ "$GOT" -eq "$GOT" ] 2>/dev/null || [ "$GOT" -lt $(( EXP - 2 )) ]; then
+              echo "ERROR: frame count mismatch!"
+              exit 1
+            fi
+          fi
+
+      - name: Upload chunk ${{ matrix.idx }}
+        if: inputs.mode != 'contact_sheet'
+        uses: actions/upload-artifact@v4
+        with:
+          name: toonchunk-${{ inputs.job_id }}-${{ matrix.idx }}
+          path: /tmp/toon_job/chunk_${{ matrix.idx }}.mp4
+          retention-days: 1
+
+  stitch_and_publish:
+    needs: render_chunk
+    if: inputs.mode != 'contact_sheet'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all rendered chunks
+        uses: actions/download-artifact@v4
+        with:
+          pattern: toonchunk-${{ inputs.job_id }}-*
+          merge-multiple: true
+          path: /tmp/toon_chunks
+
+      - name: Lossless concat -> video_only.mp4 & publish to Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          which ffmpeg >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+          python3 - << 'PYEOF'
+          import glob, subprocess
+          files = sorted(glob.glob("/tmp/toon_chunks/chunk_*.mp4"))
+          assert files, "No chunks downloaded!"
+          with open("/tmp/concat.txt", "w", encoding="utf-8") as fh:
+              for f in files:
+                  fh.write(f"file '{f}'\n")
+          subprocess.run([
+              "ffmpeg", "-y", "-loglevel", "error",
+              "-f", "concat", "-safe", "0", "-i", "/tmp/concat.txt",
+              "-c:v", "copy", "-movflags", "+faststart", "/tmp/video_only.mp4"
+          ], check=True)
+          PYEOF
+          ffprobe -v error -select_streams v:0 -show_entries stream=width,height,nb_frames,r_frame_rate -of compact /tmp/video_only.mp4 || true
+          gh release upload "toon3d-${{ inputs.job_id }}" -R "${{ github.repository }}" /tmp/video_only.mp4 --clobber
